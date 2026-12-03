@@ -19,6 +19,9 @@ import (
 
 	"golang.org/x/tools/go/packages"
 	"gopkg.in/yaml.v3"
+
+	"simd/archsimd/_gen/gentools"
+	"simd/archsimd/_gen/sgutil"
 )
 
 // buildConfigs are the configurations we report API coverage for. The API is spread
@@ -88,6 +91,9 @@ type fact struct {
 	target string
 }
 
+func (k methodKey) String() string { return k.recv + "." + k.name }
+func (k declKey) String() string   { return k.file + ": " + k.methodKey.String() }
+
 func (d *decl) methodKey() methodKey        { return methodKey{d.recv, d.name} }
 func (f fact) declKey() declKey             { return declKey{f.file, f.methodKey()} }
 func (f fact) archMethodKey() archMethodKey { return archMethodKey{f.target, f.pkg, f.methodKey()} }
@@ -96,24 +102,88 @@ func (f fact) archMethodKey() archMethodKey { return archMethodKey{f.target, f.p
 // runs count as one tool.
 func (f fact) tool() string { t, _, _ := strings.Cut(f.gen, "/"); return t }
 
-// nonSpecOps are the operations that will never come from spec: they are Go
-// conventions, not SIMD operations. They are excluded from the fact table, and
-// so from every denominator. See SPEC-TRANSITION.md §2.7.
-var nonSpecOps = map[string]bool{"String": true, "Len": true}
+// nonSpecOp reports whether name is an architecture bridge operation, ToArch
+// or a FromArch, which will never come from spec (SPEC-TRANSITION.md §2.7).
+// It's used to exclude such operations from spec's side as well as the API's.
+func nonSpecOp(name string) bool {
+	return name == "ToArch" || strings.HasSuffix(name, "FromArch")
+}
 
-func loadAPI(simdDir string) []*decl {
+// nonSpecDecl reports whether d is a declaration that will never come from
+// spec, so that it is excluded from the fact table and every denominator.
+func nonSpecDecl(d *decl) bool {
+	switch {
+	case sgutil.NonSpecAPI(d.pkg, d.recv, d.name):
+		// APIs that may be generally available without being in spec: the CPU
+		// feature checks, the ToArch and FromArch conversions, VectorBits and
+		// Emulated.
+		return true
+	case d.recv == "" && (d.name == "VectorBitSize" || d.name == "HasHardwareCarrylessMultiply"):
+		// Deprecated: VectorBitSize is the old name of VectorBits, and
+		// HasHardwareCarrylessMultiply was the one addition to the
+		// intersection of the archsimd APIs in package simd.
+		return true
+	case d.recv == "" && d.name == "ClearAVXUpperBits":
+		// Not a vector operation: a hint to the hardware with no operands.
+		return true
+	case d.recv != "" && d.name == "Merge":
+		// Deprecated: the amd64 Merge methods, replaced by IfElse, which spec
+		// covers.
+		return true
+	}
+	return false
+}
+
+// loadOverlay builds a packages.Config.Overlay map from the scratch overlay
+// directory if one is active.
+func loadOverlay(genOpts *gentools.Options) map[string][]byte {
+	if genOpts == nil {
+		return nil
+	}
+	dir := genOpts.OverlayDir()
+	if dir == "" {
+		return nil
+	}
+	root := filepath.Join(dir, "src")
+	overlay := make(map[string][]byte)
+	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return nil
+		}
+		slashRel := filepath.ToSlash(rel)
+		if !strings.HasPrefix(slashRel, "simd/") {
+			return nil
+		}
+		b, err := genOpts.ReadFile(rel)
+		if err != nil {
+			return nil
+		}
+		gorootPath := filepath.Join(genOpts.GOROOT, "src", filepath.FromSlash(rel))
+		overlay[gorootPath] = b
+		return nil
+	})
+	return overlay
+}
+
+func loadAPI(genOpts *gentools.Options, simdDir string) []*decl {
 	fset := token.NewFileSet()
 	byKey := map[declKey]*decl{}
+	overlay := loadOverlay(genOpts)
 
 	for _, bc := range buildConfigs {
 		cfg := &packages.Config{
 			// Syntax only: we compare declarations across configurations, which
 			// type-checking would not help with and would slow down. See
 			// SPEC-TRANSITION.md §2.4.
-			Mode: packages.NeedName | packages.NeedFiles | packages.NeedCompiledGoFiles | packages.NeedSyntax,
-			Dir:  simdDir,
-			Fset: fset,
-			Env:  append(os.Environ(), "GOOS="+bc.goos, "GOARCH="+bc.goarch, "GOEXPERIMENT=simd"),
+			Mode:    packages.NeedName | packages.NeedFiles | packages.NeedCompiledGoFiles | packages.NeedSyntax,
+			Dir:     simdDir,
+			Fset:    fset,
+			Env:     append(os.Environ(), "GOOS="+bc.goos, "GOARCH="+bc.goarch, "GOEXPERIMENT=simd"),
+			Overlay: overlay,
 		}
 		pkgs, err := packages.Load(cfg, ".", "./archsimd")
 		if err != nil {
@@ -263,9 +333,9 @@ func readYAML(path string) *yaml.Node {
 // eachEntry calls fn for every key/value pair of every mapping under n, depth
 // first.
 //
-// It does not follow aliases. comments.yaml merges a shared block into fourteen
-// receivers with "<<: *common_methods", and those entries are counted where
-// they are defined; expanding the merge would count them fifteen times over.
+// It does not follow aliases, so an entry merged into several mappings with
+// "<<: *anchor" is counted once, where it is defined, rather than once per
+// merge.
 func eachEntry(n *yaml.Node, fn func(key, val *yaml.Node)) {
 	if n == nil || n.Kind == yaml.AliasNode {
 		return
@@ -365,17 +435,21 @@ func countMidwayComments(genDir string) (n int) {
 	return n
 }
 
-// commonMethods returns the method names in comments.yaml's .common_methods
-// block, less [nonSpecOps]. That set is spec-common's scope, and the portable
+// commonMethods returns the method names defined in simd_emulated.go,
+// less [nonSpecDecl]. That set is spec-common's scope, and the portable
 // core a new architecture implements first.
-func commonMethods(genDir string) []string {
-	block := mapValue(readYAML(commentsPath(genDir)), ".common_methods")
+func commonMethods(api []*decl) []string {
+	seen := map[string]bool{}
 	var names []string
-	eachEntry(block, func(k, _ *yaml.Node) {
-		if !nonSpecOps[k.Value] {
-			names = append(names, k.Value)
+	for _, d := range api {
+		if d.file == "simd_emulated.go" && d.recv != "" && !nonSpecDecl(d) {
+			if !seen[d.name] {
+				seen[d.name] = true
+				names = append(names, d.name)
+			}
 		}
-	})
+	}
+	slices.Sort(names)
 	return names
 }
 

@@ -614,6 +614,12 @@ General-purpose environment variables:
 	GOPROXY
 		URL of Go module proxy. See https://go.dev/ref/mod#environment-variables
 		and https://go.dev/ref/mod#module-proxy for details.
+	GORESTRICTEDBUILD
+		Controls whether 'go build' runs in restricted mode, disabling direct
+		invocation of VCS and C toolchain binaries (forcing CGO_ENABLED=0
+		unless CGO_ENABLED=bindings is set, internal linking, no non-standard
+		.syso files, -buildvcs=false, and no VCS module fetches). May be "0"
+		(default) or "1".
 	GOROOT
 		The root of the go tree.
 	GOSUMDB
@@ -646,6 +652,7 @@ Environment variables for use with cgo:
 		The default is 'ar'.
 	CC
 		The command to use to compile C code.
+		See 'go env CC' for the current setting.
 	CGO_CFLAGS
 		Flags that cgo will pass to the compiler when compiling
 		C code.
@@ -673,6 +680,7 @@ Environment variables for use with cgo:
 		but for the linker.
 	CXX
 		The command to use to compile C++ code.
+		See 'go env CXX' for the current setting.
 	FC
 		The command to use to compile Fortran code.
 	PKG_CONFIG

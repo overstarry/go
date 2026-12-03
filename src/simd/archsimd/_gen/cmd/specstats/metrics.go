@@ -6,6 +6,7 @@ package main
 
 import (
 	"cmp"
+	"fmt"
 	"path/filepath"
 	"regexp"
 	"simd/archsimd/_gen/specgen"
@@ -91,7 +92,7 @@ type metrics struct {
 	covTarget *pivot[archMethodKey]
 	covGen    *pivot[methodKey]
 	covMulti  *tally[string] // names emitted by more than one tool
-	covCommon *tally[string] // comments.yaml's .common_methods, spec-common's scope
+	covCommon *tally[string] // simd_emulated.go's methods, spec-common's scope
 
 	specPairs, specNames int
 
@@ -116,6 +117,7 @@ type metrics struct {
 	fromSpec           *tally[declKey]
 	bounded            *tally[declKey]
 	handConflict       int
+	handConflictDecls  []string // the declarations behind handConflict, sorted
 	handConflictByFile []fileCount
 	crossPkg           *tally[methodKey]
 	mirror             *tally[methodKey]
@@ -127,6 +129,7 @@ type metrics struct {
 	catExportedFields                map[string]int
 	comments                         int
 	commentsSpecCovered              int
+	commentsSpecCoveredNames         []string // the entries behind commentsSpecCovered
 	commutDrift                      int
 }
 
@@ -142,7 +145,7 @@ func measure(api []*decl, specFuncs []*specgen.Func, genDir string) *metrics {
 
 	// The fact table: one row per declaration per configuration it builds in.
 	for _, d := range api {
-		if nonSpecOps[d.name] {
+		if nonSpecDecl(d) {
 			continue
 		}
 		m.decls = append(m.decls, d)
@@ -182,7 +185,7 @@ func measure(api []*decl, specFuncs []*specgen.Func, genDir string) *metrics {
 		}
 	}
 	m.covCommon = new(tally[string])
-	for _, n := range commonMethods(genDir) {
+	for _, n := range commonMethods(api) {
 		m.covCommon.add(n, m.covName.done(n))
 	}
 
@@ -227,7 +230,7 @@ func measure(api []*decl, specFuncs []*specgen.Func, genDir string) *metrics {
 		add(apiRecv, d.name, d.recv)
 	}
 	for p := range m.spec {
-		if !nonSpecOps[p.name] {
+		if !nonSpecOp(p.name) {
 			add(specRecv, p.name, p.recv)
 		}
 	}
@@ -334,8 +337,10 @@ func measure(api []*decl, specFuncs []*specgen.Func, genDir string) *metrics {
 		if !seenByFile[dk] {
 			seenByFile[dk] = true
 			byFile[f.file]++
+			m.handConflictDecls = append(m.handConflictDecls, fmt.Sprint(dk))
 		}
 	}
+	slices.Sort(m.handConflictDecls)
 	for _, k := range sortedKeys(byFile) {
 		m.handConflictByFile = append(m.handConflictByFile, fileCount{k, byFile[k]})
 	}
@@ -344,6 +349,8 @@ func measure(api []*decl, specFuncs []*specgen.Func, genDir string) *metrics {
 		fact.declKey, func(f fact) bool { return f.hasSep })
 
 	// simd and archsimd document the same operations from different sources.
+	// Target-specific implementation notes (such as Asm: and CPU Feature:)
+	// and directives are ignored when comparing docs.
 	m.crossPkg = new(tally[methodKey])
 	docs := map[string]map[methodKey]string{"simd": {}, "archsimd": {}}
 	for _, d := range m.decls {
@@ -353,7 +360,8 @@ func measure(api []*decl, specFuncs []*specgen.Func, genDir string) *metrics {
 	}
 	for p, sd := range docs["simd"] {
 		if ad, ok := docs["archsimd"][p]; ok {
-			m.crossPkg.add(p, sd == ad)
+			ssd, sad := stripDocNotes(sd), stripDocNotes(ad)
+			m.crossPkg.add(p, ssd != "" && ssd == sad)
 		}
 	}
 
@@ -390,6 +398,7 @@ func measure(api []*decl, specFuncs []*specgen.Func, genDir string) *metrics {
 	eachEntry(root, func(k, v *yaml.Node) {
 		if isString(v) && specNames[k.Value] {
 			m.commentsSpecCovered++
+			m.commentsSpecCoveredNames = append(m.commentsSpecCoveredNames, k.Value)
 		}
 	})
 
@@ -490,4 +499,47 @@ func specPair(f *specgen.Func) methodKey {
 		recv = f.Recv.Type.String()
 	}
 	return methodKey{recv, f.Name}
+}
+
+// stripDocNotes returns doc with target-specific implementation notes and
+// directives removed, leaving only spec-owned paragraphs.
+func stripDocNotes(doc string) string {
+	var keptParas []string
+	var curPara []string
+	flush := func() bool {
+		if len(curPara) == 0 {
+			return true
+		}
+		first := strings.TrimSpace(curPara[0])
+		if strings.HasPrefix(first, "//go:") || strings.HasPrefix(first, "//line ") {
+			return false
+		}
+		text := strings.TrimPrefix(first, "// ")
+		text = strings.TrimPrefix(text, "//")
+		if specgen.HasNotePrefix(text) {
+			return false
+		}
+		keptParas = append(keptParas, strings.Join(curPara, "\n"))
+		curPara = nil
+		return true
+	}
+
+	for _, line := range strings.Split(doc, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "//go:") || strings.HasPrefix(trimmed, "//line ") {
+			if !flush() {
+				return strings.Join(keptParas, "\n//\n")
+			}
+			break
+		}
+		if trimmed == "//" {
+			if !flush() {
+				return strings.Join(keptParas, "\n//\n")
+			}
+			continue
+		}
+		curPara = append(curPara, line)
+	}
+	flush()
+	return strings.Join(keptParas, "\n//\n")
 }
